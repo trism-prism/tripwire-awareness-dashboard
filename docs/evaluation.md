@@ -162,4 +162,75 @@ Possible next steps (not applied): use the S1 classifier score to filter or weig
 
 ## Signal-quality classifier (S1)
 
-TODO: not built yet (needs the labeling page and about 300 hand labels). Required report: precision, recall, ROC-AUC and confusion matrix on a held-out test set, against the always-credible baseline.
+**What it predicts.** Whether an event record is a real event of the coded type at roughly the coded place (label 1 = credible), from GDELT fields only. Logistic regression (median imputer, standard scaler). Features: log sources / articles / mentions, place precision (`geo_type`), root-event flag, Goldstein score, average tone, quad class, whether each actor is named, log of how many events the same news site has, and category. Trained by `make train`, scores stored by `make score`.
+
+**Labels.** 312 hand labels (125 credible, 40%) from one labeler (the project owner), drawn from the last 30 days with the five mission categories taking turns: Protest & unrest 63 (54% credible), Threats & coercion 63 (54% credible), Armed conflict 62 (44% credible), Force posture 62 (42% credible), Mass violence 62 (6% credible). Because categories were balanced rather than sampled by real frequency, the credible rate is **not** the rate across all events. Split: stratified 70/30, seed 42: 218 train, 94 test.
+
+### Result on the held-out test set (94 events, touched once)
+
+| Predictor | Precision | Recall | F1 | ROC-AUC | TN / FP / FN / TP |
+|---|---|---|---|---|---|
+| Logistic regression | 0.56 | 0.58 | 0.57 | 0.71 | 39 / 17 / 16 / 22 |
+| Always predict credible (baseline) | 0.40 | 1.00 | 0.58 | 0.50 | 0 / 56 / 0 / 38 |
+| Rule: geo_type >= 3 | 0.50 | 0.79 | 0.61 | 0.63 | 26 / 30 / 8 / 30 |
+
+ROC-AUC 95% interval for the model (bootstrap over the test set): **0.61 to 0.81**.
+
+### 5-fold cross-validation inside the training split (mean +/- std over folds)
+
+| Predictor | Precision | Recall | F1 | ROC-AUC |
+|---|---|---|---|---|
+| Logistic regression | 0.59 | 0.54 | 0.55 +/- 0.06 | 0.75 +/- 0.03 |
+| Always predict credible | 0.40 | 1.00 | 0.57 +/- 0.01 | 0.50 |
+
+### Honest reading
+
+- **Success criterion "beat always-credible on F1": **NOT met**: test F1 is 0.57 against 0.58 for always-credible, and cross-validated F1 is 0.55 +/- 0.06 against 0.57.** F1 is a poor yardstick here: flagging everything gives perfect recall, so the baseline's F1 (0.58) is hard to beat when 40% of events are credible. The one-line rule `geo_type >= 3` reaches F1 0.61 by the same route (recall 0.79, precision only 0.50).
+- **What the model does achieve is ranking and precision.** ROC-AUC 0.71 (interval 0.61 to 0.81, clearly above 0.5) against 0.63 for the rule, and precision 0.56 against 0.40 for flagging everything, at the cost of missing 42% of the credible events. For "show me the cleaner events first" that is useful; for "decide what is true" it is not.
+- **Regularisation is not the limit.** Cross-validated AUC on the training split was flat across a 3000x range of regularisation strength (0.72 to 0.745), so the ceiling is the information in the available fields, not tuning. No tuning was applied to the final model.
+- **Not ready to be trusted alone.** It should rank and de-emphasise events, not silently delete them.
+
+### What it learned (standardized coefficients; positive = more credible)
+
+| Feature | Coefficient |
+|---|---|
+| `avg_tone` | -0.85 |
+| `cat_Mass violence` | -0.83 |
+| `cat_Protest & unrest` | +0.49 |
+| `log_sources` | -0.42 |
+| `cat_Force posture` | +0.29 |
+| `quad_class` | +0.28 |
+| `geo_type` | +0.28 |
+| `log_mentions` | +0.19 |
+| `log_articles` | +0.17 |
+| `log_domain_freq` | +0.15 |
+| `has_actor2` | +0.15 |
+| `goldstein` | +0.15 |
+| `cat_Threats & coercion` | +0.03 |
+| `cat_Armed conflict` | -0.01 |
+| `has_actor1` | +0.01 |
+| `is_root` | +0.00 |
+
+Read with care: with 218 training rows these are not stable. `log_sources` is negative, which is backwards from reality: 305 of 312 labeled events have a single source and only 7 have two or more (1 of them credible), because GDELT writes an event row once with `NumSources` mostly 1. The feature has almost no spread, so the model cannot learn what extra sources are worth. Event category (Mass violence is almost never credible), average tone and place precision carry most of the signal.
+
+### Limits and next steps
+
+- One labeler, 312 labels, 94 test rows: wide uncertainty.
+- "Other conflict" events are scored too, but that category had no labels, so those scores are extrapolated.
+- After adding labels, rerun `make train` and `python -m tripwire.quality.score --all`. The saved model is refitted on all labels, so it has seen the test rows; the numbers above come from the train-split model and are the ones to quote.
+- A labeling pass that deliberately over-samples multi-source events (about 40 would do) is the cheapest way to test whether sources help; the current queue cannot target them.
+
+## Does the quality score fix the spike errors? (experiment, not adopted)
+
+**Question.** The spike spot-check failed mostly because of misread event types. Would counting only articles above a minimum quality score fix that?
+
+**Method.** Recompute each of the 10 hand-judged spikes (and the whole 32-day backtest) counting only articles scoring at or above a threshold, baseline included, then see which spikes are still flagged.
+
+| Minimum quality | Yes kept (of 3) | No kept (of 6) | Unclear kept (of 1) | Spikes in the 32-day backtest |
+|---|---|---|---|---|
+| none (current) | 3 | 6 | 1 | 298 |
+| 0.3 | 1 | 5 | 0 | 248 |
+| 0.4 | 1 | 4 | 0 | 226 |
+| 0.5 | 1 | 2 | 0 | 167 |
+
+**Result: no improvement.** The filter removes misreads (Romania drops at 0.3) but also removes two of the three real spikes (Oman, West Bank), so the share of surviving spikes that were real stays near one in three at best. The model is too weak to tell real from misread events at the level a spike count needs. Only 10 judged spikes, so this is indicative, not conclusive. The quality score is therefore used for browsing (filter, detail, table), not for spike detection. The same labeled events may overlap with these spikes, which would flatter the model, not hurt it.
