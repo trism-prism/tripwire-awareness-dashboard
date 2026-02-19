@@ -1,3 +1,5 @@
+import pytest
+
 from tripwire.fips import country_name
 from tripwire.gdelt.cameo import event_description
 
@@ -19,21 +21,18 @@ def test_unknown_or_missing_country():
     assert country_name("") == "Unknown"
 
 
-def test_cameo_exact_codes_keep_leading_zeros():
-    assert event_description("010") == "Make statement, not specified below"
-    assert event_description("14") == "PROTEST"
-
-
-def test_cameo_missing_code_falls_back_to_parent_and_says_so():
-    # 1213 is in GDELT's event data but not in its lookup file; 121 is.
-    assert event_description("1213") == event_description("121") + " (general)"
-
-
-def test_cameo_garbage_codes():
-    assert event_description("---") == "Unknown event type"
-    assert event_description(None) == "Unknown event type"
-    assert event_description("") == "Unknown event type"
-
-
-def test_cameo_missing_value_from_pandas_is_not_a_crash():
-    assert event_description(float("nan")) == "Unknown event type"
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        pytest.param("010", "Make statement, not specified below", id="exact-leading-zero"),
+        pytest.param("14", "PROTEST", id="exact-two-digit"),
+        # 1213 is in GDELT's event data but not in its lookup file; 121 is.
+        pytest.param("1213", event_description("121") + " (general)", id="missing-falls-back-to-parent"),
+        pytest.param("---", "Unknown event type", id="garbage-dashes"),
+        pytest.param(None, "Unknown event type", id="garbage-none"),
+        pytest.param("", "Unknown event type", id="garbage-empty"),
+        pytest.param(float("nan"), "Unknown event type", id="pandas-missing-nan"),
+    ],
+)
+def test_cameo_event_description(code, expected):
+    assert event_description(code) == expected
