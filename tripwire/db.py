@@ -12,9 +12,7 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "db" / "migrations"
 
 def connect(url: str | None = None) -> psycopg.Connection:
     conn = psycopg.connect(url or load_settings().database_url)
-    conn.execute(
-        "SET TIME ZONE 'UTC'"
-    )  # all times are UTC, whatever the server default
+    conn.execute("SET TIME ZONE 'UTC'")  # all times are UTC, whatever the server default
     conn.commit()
     return conn
 
