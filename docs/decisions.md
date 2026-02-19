@@ -169,3 +169,51 @@
 - **Data transfer:** dump and restore (61 MB), rehearsed into a scratch database with identical counts. It carries the labels, which exist nowhere else. A re-backfill on the host would take about 80 minutes and would lose the labels.
 - **Binary-safe dump:** use `pg_dump -f` then `docker compose cp`; PowerShell's `>` corrupts binary output.
 - **Cost:** about $9 to $13 a month estimated from measured memory and Railway's published rates (Hobby: $5 including $5 usage). Postgres memory is the uncertain part. A spending limit must be set by the owner; where exactly could not be confirmed from the docs.
+
+## Tables fit their container (no horizontal scrollbars)
+
+Streamlit grids scroll sideways when their columns are wider than the page. The events table (12
+columns) did, and the Alerts and Evidence tables clipped. Fix: fixed pixel widths on every column,
+and only the columns that fit a 1024 px window are shown. The events table drops Country (merged into
+Place, shortened to "city, country"), actors, Goldstein, tone, source count and the event type; the
+Evidence table hides Actors. All of these are still in the CSV export. Alerts shorten "quiet
+baseline" to "quiet". Verified in the browser at 1024 px. At phone width (390 px) the page does not
+scroll sideways but the tables still scroll inside their own box; a card layout would be needed to
+fix that.
+
+## Alerts: "ongoing" label, sort order, and short sentences
+
+- **Ongoing label.** `queries.spike_alerts` adds `ongoing` (same country and category flagged in the
+  previous 3 days; one SQL `EXISTS`). The Alerts table shows it as Story = new / ongoing and lists new
+  stories first. It replaced the Rule column to keep the table inside its container; the quiet-baseline
+  note moved to a caption under a selected alert. Evidence and caveats: `docs/evaluation.md`, round 3.
+- **Plain sentence per alert** (`alert_sentence`): "Iraq: 13 articles on threats & coercion so far
+  today; a typical day has 5." Shown for the top alert and for the selected row.
+- **Show on map** sets the sidebar window, category and country from an alert (`map_focus`), through a
+  button callback because Streamlit only lets you change a widget's value before it is drawn. Alerts
+  older than 7 days cannot be shown (the map window is 7 days). It narrows the alerts list to that one
+  alert too, because the Alerts tab follows the same filters; that is the existing design.
+- **Map dots** are sized in metres with pixel limits (4 to 14 px) so they spread as you zoom, and a
+  ring marks the clicked dot. pydeck turns a bare string like `meters` into a JavaScript variable, so the
+  value is passed with inner quotes.
+
+## Shareable filters and an orientation box
+
+- **Filters in the page address.** Window, categories and countries are written to the URL query
+  string (defaults left out) and restored once at the start of a visit, so a link reproduces the view.
+  The address is typed by whoever sent the link, so `restore_filters` ignores anything that is not a
+  known window, category or country code. The selected map dot is not in the link: Streamlit cannot
+  set a map selection from code.
+- **"How to read this"** box under the title, with the honest accuracy line (about 6 in 10 audited
+  alerts were real) so a first-time visitor sees the limit before the numbers.
+
+## Alert verdicts in the app (migration 003)
+
+`alert_verdicts` (day, country, category, Yes/No/Unclear, reason) stores hand verdicts on spike
+alerts, one per alert, changeable. The Alerts tab shows a small form under the evidence **only when
+`ENABLE_LABELING=1`**, the same rule as the Label page: it writes to the database and there are no
+accounts, so it must stay off on a public host. Purpose: the 50-alert audit cannot tell small
+improvements from noise (`docs/evaluation.md`), and judging alerts while using the dashboard is the
+cheapest way to reach hundreds. The 50 original verdicts stay in `docs/spike_gold_set.csv`; to measure
+on both, export the table with
+`\copy alert_verdicts TO 'verdicts.csv' CSV HEADER`. Nothing in `evaluate.py` reads the table yet.

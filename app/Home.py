@@ -1,6 +1,7 @@
 """Tripwire dashboard (PRD 5.6): map, filters, event detail, events table."""
 
 import logging
+import os
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,13 +16,14 @@ import psycopg
 import pydeck as pdk
 import streamlit as st
 
-from tripwire import queries, spikes
+from tripwire import labeling, queries, spikes
 from tripwire.config import load_settings
 from tripwire.db import connect
 from tripwire.export import events_csv
 from tripwire.fips import country_name
 from tripwire.gdelt import categories as cat
 from tripwire.gdelt.cameo import event_description
+from tripwire.gold import REASONS, VERDICTS
 from tripwire.mapview import fit_view
 from tripwire.queries import Filters
 from tripwire.web import safe_url
@@ -67,6 +69,79 @@ def actor_name(value) -> str:
 
 def one_decimal(value) -> str:
     return "not given" if value is None else f"{value:.1f}"
+
+
+def widths(**pixels: int) -> dict:
+    """Fixed pixel widths for columns, so a table fits its container instead of scrolling sideways."""
+    return {name: st.column_config.Column(name, width=w) for name, w in pixels.items()}
+
+
+def short_place(geo_fullname, country_code) -> str:
+    """'Dubai, Dubayy, United Arab Emirates' -> 'Dubai, United Arab Emirates' (short enough to read)."""
+    city = (
+        "" if pd.isna(geo_fullname) or not geo_fullname else str(geo_fullname).split(",")[0].strip()
+    )
+    country = country_name(country_code)
+    return f"{city}, {country}" if city and city != country else country
+
+
+def alert_sentence(country_code, category, count, typical, day, today) -> str:
+    """One plain sentence for an alert, e.g. 'Iraq: 13 articles on threats & coercion so far today; ...'."""
+    when = "so far today" if day == today else f"on {day}"
+    if typical < 0.5:
+        usual = "almost none"
+    else:
+        usual = f"{typical:.0f}" if abs(typical - round(typical)) < 0.05 else f"{typical:.1f}"
+    place = country_name(country_code)
+    return (
+        f"{place}: {int(count)} articles on {category.lower()} {when}; a typical day has {usual}."
+    )
+
+
+def map_focus(country_code: str, category: str, day, today) -> dict | None:
+    """Sidebar settings that show one alert on the map, or None if the map no longer holds that day
+    (it only goes back 7 days)."""
+    age = (today - day).days
+    if age > 7:
+        return None
+    return {
+        "countries": [country_code],
+        "categories": [category],
+        "window": "Last 24 hours" if age == 0 else "Last 7 days",
+    }
+
+
+def apply_focus(settings: dict, label: str):
+    """Button callback. Callbacks run before the page script, so the sidebar widgets pick this up."""
+    st.session_state.update(settings)
+    st.toast(f"Map filtered to {label}. Scroll up to see it.")
+
+
+def url_params(window: str, categories: list[str], countries: list[str]) -> dict[str, str]:
+    """Filters worth putting in the page address, so a link reproduces the view. Defaults are left out."""
+    params = {}
+    if window != next(iter(WINDOWS)):
+        params["window"] = window
+    if list(categories) != list(cat.DEFAULT_VISIBLE):
+        params["categories"] = ",".join(categories)
+    if countries:
+        params["countries"] = ",".join(countries)
+    return params
+
+
+def restore_filters(params, country_codes: list[str]) -> dict:
+    """Sidebar settings from a page address. Anything unknown or malformed is ignored, because the
+    address is typed by whoever sent the link."""
+    out = {}
+    if params.get("window") in WINDOWS:
+        out["window"] = params["window"]
+    chosen = [c for c in params.get("categories", "").split(",") if c in CATEGORY_COLORS]
+    if chosen:
+        out["categories"] = chosen
+    wanted = [c for c in params.get("countries", "").split(",") if c in set(country_codes)]
+    if wanted:
+        out["countries"] = wanted
+    return out
 
 
 def quality_text(score) -> str:
@@ -170,6 +245,15 @@ def load_trend(country: str, category: str, end):
 def render_header(latest, counts: dict, shown: int):
     st.title("Tripwire")
     st.caption("Open-source situational awareness, built on GDELT news events.")
+    with st.expander("How to read this"):
+        st.markdown(
+            "- **Map:** one dot per place and event type. Colour is the category, size is how many "
+            "sources reported it. Click a dot for the actors and the source article.\n"
+            "- **Alerts:** countries whose article count for a category is far above their own normal. "
+            "In a hand audit about 6 in 10 alerts were real, so open the articles before briefing.\n"
+            "- **Quality score:** a small model's rough guess that a record is a real event. It orders "
+            "records; it does not decide what is true."
+        )
     left, middle, right = st.columns(3)
     age = minutes_ago(latest)
     left.metric(
@@ -182,7 +266,45 @@ def render_header(latest, counts: dict, shown: int):
         st.warning(f"Data is {age_text(age)}; the target is under {STALE_AFTER_MIN} minutes.")
 
 
+def rank_alerts(alerts: pd.DataFrame, by: str) -> pd.DataFrame:
+    """New stories first, then continuing ones (they were false more often in the audit); each by `by`."""
+    return alerts.sort_values(["ongoing", by], ascending=[True, False]).reset_index(drop=True)
+
+
+def render_top_alerts(available: list[str]):
+    """The three highest-ranked alerts of the latest day, above the map. Not affected by the sidebar
+    filters, so pressing Show on map (which sets them) does not make these disappear."""
+    days = load_alert_days()
+    if not days:
+        return
+    day, today = days[0], datetime.now(UTC).date()
+    alerts = load_alerts(day)
+    alerts = alerts[alerts["category"].isin(cat.DEFAULT_VISIBLE)]
+    top = rank_alerts(alerts, "z").head(3)
+    if top.empty:
+        return
+    st.subheader("Biggest alerts" + (" so far today" if day == today else f" on {day}"))
+    for column, row in zip(st.columns(len(top)), top.itertuples(), strict=True):
+        with column:
+            ongoing = " *(ongoing)*" if row.ongoing else ""
+            st.markdown(
+                alert_sentence(
+                    row.country_code, row.category, row.count, row.baseline_median, day, today
+                )
+                + ongoing
+            )
+            focus = map_focus(row.country_code, row.category, day, today)
+            if focus and row.country_code in available:
+                st.button(
+                    "Show on map",
+                    on_click=apply_focus,
+                    args=(focus, f"{country_name(row.country_code)}, {row.category}"),
+                    key=f"top-{row.country_code}-{row.category}",
+                )
+
+
 def render_legend(counts: dict):
+    st.caption("Dot size = number of sources. Click a dot for details.")
     for name, (light, dark) in CATEGORY_COLORS.items():
         if name in counts:
             colour = dark if is_dark() else light
@@ -190,6 +312,35 @@ def render_legend(counts: dict):
                 f"<span style='color:{colour}'>●</span> {name} — {counts[name]:,}",
                 unsafe_allow_html=True,
             )
+
+
+def selected_ring(df: pd.DataFrame, state, dark: bool):
+    """An outline layer around the clicked dot, or None. `state` is what Streamlit stored under the
+    map's key on the previous run (None before the first click)."""
+    try:
+        picked = state["selection"]["objects"].get("events") or []
+        event_id = int(picked[0]["global_event_id"])
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+    one = df[df["global_event_id"] == event_id]
+    if one.empty:  # the data changed since the click
+        return None
+    return pdk.Layer(
+        "ScatterplotLayer",
+        id="selected",
+        data=one[["lon", "lat", "radius"]],
+        get_position=["lon", "lat"],
+        get_radius="radius",
+        radius_units="'meters'",
+        radius_scale=METRES_PER_RADIUS_UNIT,
+        radius_min_pixels=7,
+        radius_max_pixels=18,
+        filled=False,
+        stroked=True,
+        get_line_color=[255, 255, 255, 255] if dark else [20, 20, 20, 255],
+        line_width_min_pixels=3,
+        pickable=False,
+    )
 
 
 def render_map(points: pd.DataFrame, key: str):
@@ -220,7 +371,7 @@ def render_map(points: pd.DataFrame, key: str):
         # limits stop them vanishing at world view or swamping the map up close.
         radius_units="'meters'",  # inner quotes: pydeck reads a bare word as a JS variable
         radius_scale=METRES_PER_RADIUS_UNIT,
-        radius_min_pixels=3,
+        radius_min_pixels=4,
         radius_max_pixels=14,
         stroked=True,
         get_line_color=[20, 20, 20, 200] if dark else [255, 255, 255, 230],
@@ -228,12 +379,16 @@ def render_map(points: pd.DataFrame, key: str):
         pickable=True,
         auto_highlight=True,
     )
+    layers = [layer]
+    ring = selected_ring(df, st.session_state.get(key), dark)
+    if ring is not None:
+        layers.append(ring)
     tooltip = {
         "text": "{category}\n{geo_fullname} ({country})\n"
         "{n_events} event(s), best sourced by {num_sources} source(s) · {added} UTC"
     }
     deck = pdk.Deck(
-        layers=[layer],
+        layers=layers,
         initial_view_state=pdk.ViewState(**fit_view(df["lon"], df["lat"])),
         tooltip=tooltip,
         map_style="dark" if dark else "light",  # must match the palette shade chosen above
@@ -283,7 +438,7 @@ def render_detail(event_id: int | None, n_here: int = 1):
         st.caption("No usable source link.")
 
 
-def render_alerts(categories: list[str], countries: list[str]):
+def render_alerts(categories: list[str], countries: list[str], available: list[str]):
     days = load_alert_days()
     if not days:
         st.info(
@@ -300,24 +455,33 @@ def render_alerts(categories: list[str], countries: list[str]):
     alerts = alerts[alerts["category"].isin(categories)]
     if countries:
         alerts = alerts[alerts["country_code"].isin(countries)]
-    alerts = alerts.sort_values(RANKINGS[rank], ascending=False).reset_index(drop=True)
+    alerts = rank_alerts(alerts, RANKINGS[rank])
     if alerts.empty:
         st.info("No spikes for this day with the current category and country filters.")
         return
     st.caption(
         "A spike is a country and category with at least 10 distinct news articles in a day and a Score of 3 or more. "
         "Score = how far above a typical day it is, measured in normal day-to-day swings; the "
-        "typical day is the median of the previous 28 days. 'Quiet baseline' means the place is "
-        "usually near zero, so a Poisson spread is used. Select a row to see its articles below and chart it in the Trend tab."
+        "typical day is the median of the previous 28 days. 'Ongoing' means the same country and category was "
+        "also flagged in the previous 3 days, so it is probably the same story continuing; in the 50-alert "
+        "audit those were real less often (43% against 72%, a small sample). Select a row to see its "
+        "articles below and chart it in the Trend tab."
+    )
+    top = alerts.iloc[0]
+    st.markdown(
+        "**Top alert:** "
+        + alert_sentence(
+            top["country_code"], top["category"], top["count"], top["baseline_median"], day, today
+        )
     )
     table = pd.DataFrame(
         {
             "Country": alerts["country_code"].map(country_name),
             "Category": alerts["category"],
             "Articles": alerts["count"],
-            "Typical day": alerts["baseline_median"].round(1),
+            "Typical": alerts["baseline_median"].round(1),
             "Score": alerts["z"].round(1),
-            "Rule": np.where(alerts["baseline_mad"] > 0, "normal", "quiet baseline"),
+            "Story": np.where(alerts["ongoing"], "ongoing", "new"),
         }
     )
     # The key changes with the data, so an old row selection can never point at a different row.
@@ -329,6 +493,14 @@ def render_alerts(categories: list[str], countries: list[str]):
         on_select="rerun",
         selection_mode="single-row",
         key=key,
+        column_config=widths(
+            Country=100,
+            Category=130,
+            Articles=70,
+            Typical=70,
+            Score=55,
+            Story=70,
+        ),
     )
     rows = state.selection.rows
     if rows and rows[0] < len(alerts):
@@ -336,7 +508,25 @@ def render_alerts(categories: list[str], countries: list[str]):
         if st.session_state.get("alert_pick") != pick:  # only on a new click, so the Trend
             st.session_state["alert_pick"] = pick  # tab's own pickers still work afterwards
             st.session_state["trend_country"], st.session_state["trend_category"] = pick
+        row = alerts.loc[rows[0]]
+        if rows[0] != 0:  # row 0 is the top alert, whose sentence is already above the table
+            st.markdown(alert_sentence(*pick, row["count"], row["baseline_median"], day, today))
+        if row["baseline_mad"] == 0:
+            st.caption(
+                "Quiet baseline: this place is usually near zero, so the normal spread is a Poisson estimate."
+            )
+        focus = map_focus(*pick, day, today)
+        if focus and pick[0] in available:
+            st.button(
+                "Show on map",
+                on_click=apply_focus,
+                args=(focus, f"{country_name(pick[0])}, {pick[1]}"),
+                help="Sets the sidebar filters to this country, category and time window.",
+            )
+        else:
+            st.caption("The map only holds the last 7 days, so this alert cannot be shown on it.")
         render_evidence(day, *pick)
+        render_verdict(day, *pick)
     else:
         st.caption("Select a row to see the articles behind that alert.")
 
@@ -403,8 +593,13 @@ def render_trend(country_codes: list[str]):
         st.dataframe(shown.round(1), hide_index=True, width="stretch")
 
 
-def evidence_table(evidence: pd.DataFrame) -> pd.DataFrame:
+def evidence_table(evidence: pd.DataFrame, country_code: str | None = None) -> pd.DataFrame:
     """How the articles behind an alert are shown: what each was coded as, plus a safe link."""
+    places = (
+        evidence["geo_fullname"]
+        if country_code is None
+        else [short_place(g, country_code) for g in evidence["geo_fullname"]]
+    )
     return pd.DataFrame(
         {
             "Coded as": evidence["event_code"].map(event_description),
@@ -412,7 +607,7 @@ def evidence_table(evidence: pd.DataFrame) -> pd.DataFrame:
                 f"{actor_name(a1)} -> {actor_name(a2)}"
                 for a1, a2 in zip(evidence["actor1_name"], evidence["actor2_name"], strict=True)
             ],
-            "Place": evidence["geo_fullname"],
+            "Place": places,
             "Sources": evidence["num_sources"],
             "Quality": pd.to_numeric(evidence["quality_score"]).round(2),
             "Article": evidence["source_url"].map(safe_url),
@@ -432,11 +627,47 @@ def render_evidence(day, country: str, category: str):
         "do not brief it."
     )
     st.dataframe(
-        evidence_table(evidence),
+        evidence_table(evidence, country),
         hide_index=True,
         width="stretch",
-        column_config={"Article": st.column_config.LinkColumn("Article", display_text="open")},
+        # Actors stay in the frame (and the tests) but are not shown: five columns fit without a scrollbar.
+        column_order=["Coded as", "Place", "Sources", "Quality", "Article"],
+        column_config=widths(**{"Coded as": 215, "Place": 150, "Sources": 60, "Quality": 60})
+        | {"Article": st.column_config.LinkColumn("Article", display_text="open", width=55)},
     )
+
+
+def render_verdict(day, country: str, category: str):
+    """Record whether this alert was about something real. Local use only: it writes to the database
+    and there are no user accounts, so it is off unless ENABLE_LABELING=1 (same rule as the Label page)."""
+    if os.environ.get("ENABLE_LABELING") != "1":
+        return
+    with connect() as conn:
+        saved = labeling.alert_verdict(conn, day, country, category)
+    key = f"{day}-{country}-{category}"
+    st.markdown(
+        "**Your verdict on this alert** (saved locally; builds the set alert precision is measured on)"
+    )
+    verdict = st.radio(
+        "Is it about something real, as coded?",
+        VERDICTS,
+        index=VERDICTS.index(saved["verdict"]) if saved else None,
+        horizontal=True,
+        key=f"verdict-{key}",
+    )
+    reason = ""
+    if verdict == "No":
+        reason = st.selectbox(
+            "Why not?",
+            ["", *REASONS],
+            index=(["", *REASONS].index(saved["reason"]) if saved and saved["reason"] else 0),
+            format_func=lambda r: r or "(not given)",
+            key=f"reason-{key}",
+        )
+    if st.button("Save verdict", disabled=verdict is None, key=f"save-{key}"):
+        with connect() as conn:
+            labeling.save_alert_verdict(conn, day, country, category, verdict, reason)
+        st.success("Saved.")
 
 
 def render_table(f: Filters):
@@ -452,19 +683,18 @@ def render_table(f: Filters):
         help=f"Up to {queries.EXPORT_LIMIT:,} events matching the current filters, one row per event. "
         "Data: The GDELT Project (gdeltproject.org).",
     )
-    st.caption(f"The table shows the {len(table):,} best-sourced events in view.")
+    st.caption(
+        f"The table shows the {len(table):,} best-sourced events in view. The CSV also has "
+        "event type, actors, Goldstein score, tone and source counts."
+    )
     out = pd.DataFrame(
         {
-            "When (UTC)": table["date_added"].dt.strftime("%Y-%m-%d %H:%M"),
+            "When (UTC)": table["date_added"].dt.strftime("%m-%d %H:%M"),
             "Category": table["category"],
-            "Country": table["country_code"].map(country_name),
-            "Place": table["geo_fullname"],
-            "Actor 1": table["actor1_name"],
-            "Actor 2": table["actor2_name"],
-            "Event": table["event_code"].map(event_description),
-            "Sources": table["num_sources"],
-            "Goldstein": table["goldstein"],
-            "Tone": table["avg_tone"],
+            "Place": [
+                short_place(g, c)
+                for g, c in zip(table["geo_fullname"], table["country_code"], strict=True)
+            ],
             "Quality": pd.to_numeric(table["quality_score"]).round(
                 2
             ),  # all-NULL column is object dtype
@@ -475,7 +705,11 @@ def render_table(f: Filters):
         out,
         hide_index=True,
         width="stretch",
-        column_config={"Source": st.column_config.LinkColumn("Source", display_text="open")},
+        column_config=widths(**{"When (UTC)": 90, "Category": 125, "Place": 195})
+        | {
+            "Quality": st.column_config.NumberColumn("Quality", width=60),
+            "Source": st.column_config.LinkColumn("Source", display_text="open", width=55),
+        },
     )
 
 
@@ -522,15 +756,22 @@ def main():
         st.info("No data yet. Run `make backfill DAYS=1` to load some events.")
         st.stop()
 
+    if "filters_restored" not in st.session_state:  # once per visit: later runs follow the widgets
+        st.session_state["filters_restored"] = True
+        st.session_state.update(restore_filters(st.query_params, [c for c, _ in countries]))
+    st.session_state.setdefault("categories", list(cat.DEFAULT_VISIBLE))
     with st.sidebar:
         st.header("Filters")
         window = st.selectbox(
-            "Time window", list(WINDOWS), help="Based on when GDELT reported the event."
+            "Time window",
+            list(WINDOWS),
+            key="window",
+            help="Based on when GDELT reported the event.",
         )
         chosen = st.multiselect(
             "Categories",
             list(CATEGORY_COLORS),
-            default=cat.DEFAULT_VISIBLE,
+            key="categories",  # keyed so the Show on map button can set it
             help="'Other conflict' is hidden by default.",
         )
         picked_countries = st.multiselect(
@@ -571,9 +812,13 @@ def main():
         min_sources,
         min_quality=min_quality,
     )
+    wanted_params = url_params(window, chosen, picked_countries)
+    if dict(st.query_params) != wanted_params:
+        st.query_params.from_dict(wanted_params)
     counts, points = load_view(f)
 
     render_header(latest, counts, len(points))
+    render_top_alerts([code for code, _ in countries])
     with st.sidebar:
         st.subheader("Legend")
         render_legend(counts)
@@ -597,7 +842,7 @@ def main():
         ["Alerts", "Trend", "Events table", "About"]
     )
     with alerts_tab:
-        render_alerts(chosen, picked_countries)
+        render_alerts(chosen, picked_countries, [code for code, _ in countries])
     with trend_tab:
         render_trend([code for code, _ in countries])
     with events_tab:

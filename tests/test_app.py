@@ -8,7 +8,19 @@ import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from app.Home import age_text, evidence_table, prepare_points, quality_text, safe_url
+from app.Home import (
+    age_text,
+    alert_sentence,
+    evidence_table,
+    map_focus,
+    prepare_points,
+    quality_text,
+    restore_filters,
+    safe_url,
+    selected_ring,
+    short_place,
+    url_params,
+)
 from tests.test_queries import add
 
 APP = str(Path(__file__).resolve().parent.parent / "app" / "Home.py")
@@ -146,8 +158,21 @@ def test_alerts_tab_lists_spikes_highest_score_first(conn, app_env):
     assert not at.exception
     table = alerts_table(at)
     assert list(table["Country"]) == ["Israel", "Ukraine"]
-    assert list(table["Rule"]) == ["quiet baseline", "normal"]
+    assert list(table["Story"]) == ["new", "new"]
     assert list(table["Score"]) == [9.5, 6.0]
+
+
+def test_ongoing_stories_are_labelled_and_listed_after_new_ones(conn, app_env):
+    from datetime import UTC, datetime, timedelta
+
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    add(conn, 1)
+    add_spike(conn, "UP", "Armed conflict", count=30, z=9.0, day=yesterday)
+    add_spike(conn, "UP", "Armed conflict", count=30, z=9.0)  # same story, a day later
+    add_spike(conn, "IS", "Protest & unrest", count=12, z=4.0)  # lower score but new
+    table = alerts_table(run_app())
+    assert list(table["Country"]) == ["Israel", "Ukraine"]
+    assert list(table["Story"]) == ["new", "ongoing"]
 
 
 def test_alerts_can_be_ranked_by_event_count(conn, app_env):
@@ -267,3 +292,137 @@ def test_alerts_tab_tells_the_user_to_select_a_row_for_evidence(conn, app_env):
     at = run_app()
     assert not at.exception
     assert any("Select a row to see the articles" in c.value for c in at.caption)
+
+
+def test_short_place_keeps_city_and_country_and_survives_missing_values():
+    assert short_place("Dubai, Dubayy, United Arab Emirates", "AE") == "Dubai, United Arab Emirates"
+    assert short_place("Ukraine", "UP") == "Ukraine"  # country-level record: no repeated name
+    assert short_place(float("nan"), "UP") == "Ukraine"  # pandas gives NaN, which is truthy
+    assert short_place(None, "UP") == "Ukraine"
+
+
+def test_alert_sentence_is_plain_and_handles_a_quiet_baseline():
+    from datetime import date
+
+    today = date(2026, 10, 12)
+    text = alert_sentence("IZ", "Threats & coercion", 13, 5.0, today, today)
+    assert text == "Iraq: 13 articles on threats & coercion so far today; a typical day has 5."
+    older = alert_sentence("IZ", "Armed conflict", 21, 2.5, date(2026, 10, 10), today)
+    assert "on 2026-10-10" in older and "typical day has 2.5" in older
+    assert alert_sentence("IZ", "Armed conflict", 12, 0.0, today, today).endswith(
+        "has almost none."
+    )
+
+
+def test_map_focus_sets_filters_and_refuses_days_the_map_does_not_hold():
+    from datetime import date
+
+    today = date(2026, 10, 12)
+    assert map_focus("IZ", "Armed conflict", today, today) == {
+        "countries": ["IZ"],
+        "categories": ["Armed conflict"],
+        "window": "Last 24 hours",
+    }
+    assert map_focus("IZ", "Armed conflict", date(2026, 10, 9), today)["window"] == "Last 7 days"
+    assert map_focus("IZ", "Armed conflict", date(2026, 10, 1), today) is None
+
+
+def test_selected_ring_only_for_a_dot_that_is_on_the_map():
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {"global_event_id": [7, 8], "lon": [1.0, 2.0], "lat": [3.0, 4.0], "radius": [5, 6]}
+    )
+    clicked = {"selection": {"objects": {"events": [{"global_event_id": 8}]}}}
+    assert selected_ring(df, clicked, dark=False) is not None
+    gone = {"selection": {"objects": {"events": [{"global_event_id": 99}]}}}
+    assert selected_ring(df, gone, dark=False) is None
+    assert selected_ring(df, None, dark=False) is None  # before any click
+    assert selected_ring(df, {"selection": {"objects": {}}}, dark=False) is None
+
+
+def test_filters_round_trip_through_the_page_address():
+    from tripwire.gdelt.categories import DEFAULT_VISIBLE
+
+    assert (
+        url_params("Last 24 hours", list(DEFAULT_VISIBLE), []) == {}
+    )  # defaults stay out of the URL
+    params = url_params("Last 7 days", ["Armed conflict"], ["UP", "IS"])
+    assert params == {"window": "Last 7 days", "categories": "Armed conflict", "countries": "UP,IS"}
+    assert restore_filters(params, ["UP", "IS", "IR"]) == {
+        "window": "Last 7 days",
+        "categories": ["Armed conflict"],
+        "countries": ["UP", "IS"],
+    }
+
+
+def test_restore_filters_ignores_anything_it_does_not_recognise():
+    junk = {"window": "Last 99 years", "categories": "Nope,<script>", "countries": "ZZ,UP"}
+    assert restore_filters(junk, ["UP"]) == {"countries": ["UP"]}
+    assert restore_filters({}, ["UP"]) == {}
+
+
+def test_page_address_sets_the_sidebar(conn, app_env):
+    add(conn, 1)
+    at = AppTest.from_file(APP, default_timeout=30)
+    at.query_params["window"] = "Last 7 days"
+    at.query_params["countries"] = "UP"
+    at.run()
+    assert not at.exception
+    assert widget(at, "selectbox", "Time window").value == "Last 7 days"
+    assert widget(at, "multiselect", "Countries").value == ["UP"]
+    # Writing the address back is checked in the browser: AppTest does not report it.
+
+
+def _verdict_form():
+    from app.Home import render_verdict
+
+    render_verdict("2026-10-01", "UP", "Armed conflict")
+
+
+def test_verdict_form_is_only_there_when_labeling_is_enabled(conn, app_env, monkeypatch):
+    monkeypatch.delenv("ENABLE_LABELING", raising=False)
+    at = AppTest.from_function(_verdict_form, default_timeout=30).run()
+    assert not at.exception
+    assert len(at.radio) == 0  # nothing to click, nothing can be written
+
+    monkeypatch.setenv("ENABLE_LABELING", "1")
+    at = AppTest.from_function(_verdict_form, default_timeout=30).run()
+    assert not at.exception
+    assert [o for o in at.radio[0].options] == ["Yes", "No", "Unclear"]
+    assert at.button[0].disabled  # no verdict chosen yet
+
+
+def test_verdict_form_saves_the_verdict_and_reason(conn, app_env, monkeypatch):
+    monkeypatch.setenv("ENABLE_LABELING", "1")
+    at = AppTest.from_function(_verdict_form, default_timeout=30).run()
+    at.radio[0].set_value("No").run()
+    at.selectbox[0].set_value("misread_type").run()
+    at.button[0].click().run()
+    assert not at.exception
+    row = conn.execute(
+        "SELECT day::text, country_code, verdict, reason FROM alert_verdicts"
+    ).fetchone()
+    assert row == ("2026-10-01", "UP", "No", "misread_type")
+    again = AppTest.from_function(_verdict_form, default_timeout=30).run()
+    assert again.radio[0].value == "No"  # remembered on reload
+
+
+def test_top_alerts_sit_above_the_map_new_stories_first(conn, app_env):
+    from datetime import UTC, datetime, timedelta
+
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    add(conn, 1)
+    add_spike(conn, "UP", "Armed conflict", count=30, z=9.0, day=yesterday)
+    add_spike(conn, "UP", "Armed conflict", count=30, z=9.0)  # ongoing
+    add_spike(conn, "IS", "Protest & unrest", count=12, z=4.0)  # new
+    at = run_app()
+    assert not at.exception
+    sentences = [
+        m.value for m in at.markdown if "articles on" in m.value and "so far today" in m.value
+    ]
+    # the same two sentences also appear in the Alerts tab; the first two are the top-alert cards
+    assert sentences[0].startswith("Israel:")
+    assert sentences[1].startswith("Ukraine:") and sentences[1].endswith("*(ongoing)*")
+    # Only Ukraine has events in the test data, so only its card can offer Show on map.
+    assert [b.label for b in at.button].count("Show on map") == 1
