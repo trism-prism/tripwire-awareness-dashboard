@@ -110,7 +110,7 @@ no user accounts; without the variable it shows "switched off".
 
 ### 6. After it is live
 - Set the spending limit (above) if you did not already, and check usage after a week.
-- Put the URL in the README, in `docs/mission_case.md` and on your resume.
+- Put the URL in the README and on your resume.
 - Keep your local database as the source for labels. The hosted copy is read-only in practice:
   new labels you make locally do not reach it unless you dump and restore again, then run
   `python -m tripwire.quality.score --all` against it if you retrain.
