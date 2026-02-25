@@ -27,7 +27,9 @@ def test_unknown_or_missing_country():
         pytest.param("010", "Make statement, not specified below", id="exact-leading-zero"),
         pytest.param("14", "PROTEST", id="exact-two-digit"),
         # 1213 is in GDELT's event data but not in its lookup file; 121 is.
-        pytest.param("1213", event_description("121") + " (general)", id="missing-falls-back-to-parent"),
+        pytest.param(
+            "1213", event_description("121") + " (general)", id="missing-falls-back-to-parent"
+        ),
         pytest.param("---", "Unknown event type", id="garbage-dashes"),
         pytest.param(None, "Unknown event type", id="garbage-none"),
         pytest.param("", "Unknown event type", id="garbage-empty"),
